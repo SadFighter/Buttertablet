@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""buttertablet: 2-in-1 support (rotation, touch and pen mapping, tablet mode, on-screen keyboard)."""
+import argparse, fcntl, json, os, queue, re, signal, subprocess, sys, threading, tomllib
+from pathlib import Path
+
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp"))
+LOCK, PIDFILE = RUN / "buttertablet.lock", RUN / "buttertablet.pid"
+DEFAULTS = {"output": "auto", "rotate": "auto", "keyboard": "auto",
+            "keyboard_command": "", "invert_portrait": False}
+ORIENT = {"normal": "normal", "bottom-up": "inverted", "left-up": "left", "right-up": "right"}
+PANEL = re.compile(r"^(eDP|LVDS|DSI)")
+
+def log(*a):
+    print("buttertablet:", *a, file=sys.stderr, flush=True)
+
+def run(*cmd):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(e)
+        return ""
+    if p.returncode:
+        log(" ".join(cmd), "->", p.stderr.strip())
+    return p.stdout
+
+def config():
+    cfg = dict(DEFAULTS)
+    home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    for path in (Path("/etc/buttertablet.toml"), home / "buttertablet.toml"):
+        if path.exists():
+            try:
+                cfg.update(tomllib.loads(path.read_text()))
+            except tomllib.TOMLDecodeError as e:
+                log(path, e)
+    return cfg
+
+class X11:
+    keyboard = "onboard"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def output(self):
+        if self.cfg["output"] != "auto":
+            return self.cfg["output"]
+        for line in run("xrandr", "--query").splitlines():
+            f = line.split()
+            if len(f) > 1 and f[1] == "connected" and PANEL.match(f[0]):
+                return f[0]
+
+    def devices(self):
+        """Touchscreens and on-screen pens, any vendor: [(id, name)]."""
+        found = []
+        for i in run("xinput", "list", "--id-only").split():
+            m = re.search(r'Device Node.*"(.+)"', run("xinput", "list-props", i))
+            if not m:
+                continue
+            node = m.group(1)
+            props = run("udevadm", "info", "--query=property", f"--name={node}").split()
+            direct = False
+            if "ID_INPUT_TABLET=1" in props:
+                try:  # bit 1 = INPUT_PROP_DIRECT (pen on a screen)
+                    mask = Path(f"/sys/class/input/{Path(node).name}/device/properties").read_text()
+                    direct = bool(int(mask.split()[-1], 16) & 2)
+                except (OSError, ValueError, IndexError):
+                    pass
+            if direct or "ID_INPUT_TOUCHSCREEN=1" in props:
+                found.append((i, run("xinput", "list", "--name-only", i).strip()))
+        return found
+
+    def rotate(self, direction):
+        out = self.output()
+        if not out:
+            return log("no built-in screen found; set 'output' in the config")
+        run("xrandr", "--output", out, "--rotate", direction)
+        for i, _ in self.devices():
+            run("xinput", "map-to-output", i, out)
+
+class Wayland:
+    keyboard = "wvkbd-mobintl -L 300"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.sway = bool(os.environ.get("SWAYSOCK"))
+
+    def output(self):
+        if self.cfg["output"] != "auto":
+            return self.cfg["output"]
+        if self.sway:
+            names = [o["name"] for o in json.loads(run("swaymsg", "-t", "get_outputs", "-r") or "[]")]
+        else:
+            names = [l.split()[0] for l in run("wlr-randr").splitlines() if l and not l[0].isspace()]
+        return next((n for n in names if PANEL.match(n)), None)
+
+    def devices(self):
+        if not self.sway:
+            return []
+        inputs = json.loads(run("swaymsg", "-t", "get_inputs", "-r") or "[]")
+        return [(d["identifier"], d["name"]) for d in inputs if d["type"] in ("touch", "tablet_tool")]
+
+    def rotate(self, direction):
+        out = self.output()
+        if not out:
+            return log("no built-in screen found; set 'output' in the config")
+        # sway's command turns clockwise; wlr-randr follows the protocol (counter-clockwise)
+        left, right = ("270", "90") if self.sway else ("90", "270")
+        t = {"normal": "normal", "inverted": "180", "left": left, "right": right}[direction]
+        if self.sway:
+            run("swaymsg", "output", out, "transform", t)
+            for ident, _ in self.devices():
+                run("swaymsg", "input", f'"{ident}"', "map_to_output", out)
+        else:
+            run("wlr-randr", "--output", out, "--transform", t)
+
+def backend(cfg):
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return Wayland(cfg)
+    if os.environ.get("DISPLAY"):
+        return X11(cfg)
+    sys.exit("buttertablet: no graphical session")
+
+def tablet_switches():
+    try:
+        import evdev
+    except ImportError:
+        return []
+    found = []
+    for path in evdev.list_devices():
+        try:
+            d = evdev.InputDevice(path)
+            if evdev.ecodes.SW_TABLET_MODE in d.capabilities().get(evdev.ecodes.EV_SW, []):
+                found.append(d)
+        except OSError:
+            pass
+    return found
+
+def in_tablet_mode(switches):
+    if not switches:
+        return False
+    import evdev
+    code = evdev.ecodes.SW_TABLET_MODE
+    return any(code in _active(d) for d in switches)
+
+def _active(dev):
+    """Codes of the switches that are currently on (EVIOCGSW)."""
+    buf = bytearray(8)
+    fcntl.ioctl(dev.fd, 0x8008451B, buf)
+    bits = int.from_bytes(buf, "little")
+    return {i for i in range(64) if bits >> i & 1}
+
+class Daemon:
+    def __init__(self):
+        self.cfg = config()
+        self.screen = backend(self.cfg)
+        self.switches = tablet_switches()
+        self.events = queue.Queue()
+        self.orientation, self.applied, self.tablet = "normal", None, False
+        self.osk = self.sensor = None
+
+    def read_sensor(self):
+        try:
+            self.sensor = subprocess.Popen(["stdbuf", "-oL", "monitor-sensor", "--accel"],
+                                           stdout=subprocess.PIPE, text=True)
+        except OSError as e:
+            return log(e)
+        for line in self.sensor.stdout:
+            m = re.search(r"orientation(?: changed)?: ([a-z-]+)", line)
+            if m and m.group(1) in ORIENT:
+                self.events.put(m.group(1))
+
+    def keyboard(self, show):
+        if show and (not self.osk or self.osk.poll() is not None):
+            cmd = self.cfg["keyboard_command"] or self.screen.keyboard
+            try:
+                self.osk = subprocess.Popen(cmd.split())
+            except OSError as e:
+                log(e)
+        elif not show and self.osk:
+            self.osk.terminate()
+            self.osk.wait()
+            self.osk = None
+
+    def update(self):
+        mode = self.cfg["rotate"]
+        if mode == "auto":
+            mode = "tablet" if self.switches else "always"
+        if mode == "never" or LOCK.exists():
+            return
+        want = ORIENT[self.orientation]
+        if mode == "tablet" and not self.tablet:
+            want = "normal"
+        if self.cfg["invert_portrait"]:
+            want = {"left": "right", "right": "left"}.get(want, want)
+        if want != self.applied:
+            self.screen.rotate(want)
+            self.applied = want
+
+    def loop(self):
+        handle = open(PIDFILE, "a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("buttertablet is already running")
+        handle.truncate(0)
+        handle.write(str(os.getpid()))
+        handle.flush()
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        threading.Thread(target=self.read_sensor, daemon=True).start()
+        log("tablet switch", "found" if self.switches else "not found")
+        try:
+            while True:
+                try:
+                    self.orientation = self.events.get(timeout=0.5)
+                except queue.Empty:
+                    pass
+                try:
+                    tablet = in_tablet_mode(self.switches)
+                except OSError:  # switch re-enumerated, e.g. after suspend
+                    self.switches, tablet = tablet_switches(), self.tablet
+                if tablet != self.tablet:
+                    self.tablet = tablet
+                    if self.cfg["keyboard"] == "auto":
+                        self.keyboard(tablet)
+                self.update()
+        finally:
+            self.keyboard(False)
+            if self.sensor:
+                self.sensor.terminate()
+
+def main():
+    ap = argparse.ArgumentParser(prog="buttertablet")
+    ap.add_argument("command", nargs="?", default="daemon",
+                    choices=["daemon", "lock", "rotate", "status"])
+    ap.add_argument("direction", nargs="?", choices=list(ORIENT.values()))
+    a = ap.parse_args()
+    if a.command == "daemon":
+        Daemon().loop()
+    elif a.command == "lock":
+        if LOCK.exists():
+            LOCK.unlink()
+        else:
+            LOCK.touch()
+        print("locked" if LOCK.exists() else "unlocked")
+    elif a.command == "rotate":
+        if not a.direction:
+            ap.error("rotate needs a direction")
+        LOCK.touch()  # manual choice stays until unlocked
+        backend(config()).rotate(a.direction)
+    else:
+        s = backend(config())
+        switches = tablet_switches()
+        print("session:     ", type(s).__name__)
+        print("screen:      ", s.output())
+        print("touch/pen:   ", ", ".join(n for _, n in s.devices()) or "none listed")
+        print("tablet mode: ", in_tablet_mode(switches) if switches else "no switch readable")
+        print("rotation:    ", "locked" if LOCK.exists() else "unlocked")
+
+if __name__ == "__main__":
+    main()

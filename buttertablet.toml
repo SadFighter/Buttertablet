@@ -1,0 +1,5 @@
+output = "auto"           # or e.g. "eDP-1"
+rotate = "auto"           # auto | tablet | always | never
+keyboard = "auto"         # auto | never
+keyboard_command = ""     # default: onboard (X11), wvkbd-mobintl (Wayland)
+invert_portrait = false   # true if left and right are swapped
